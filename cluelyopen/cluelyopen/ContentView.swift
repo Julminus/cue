@@ -253,63 +253,38 @@ struct OverlayBarView: View {
                 .help("End this session (archived to History)")
             }
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        // Everything that already happened this session.
-                        ForEach(model.sessionItems) { item in
-                            sessionItemView(item)
-                        }
-                        // The in-progress answer (streaming), not yet committed.
-                        if !model.answer.isEmpty {
-                            answerView(model.answer, contextLabel: model.contextLabel,
-                                       query: model.query)
-                        }
-                        // What is being said right now, not yet committed.
-                        if !model.liveThem.isEmpty || !model.liveMe.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                if !model.liveThem.isEmpty { speechLine(.them, model.liveThem, live: true) }
-                                if !model.liveMe.isEmpty { speechLine(.me, model.liveMe, live: true) }
-                            }
-                        }
-                        if !model.status.isEmpty {
-                            Text(model.status).font(.caption).foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        Color.clear.frame(height: 1).id("bottom")
+            // No auto-scroll: new lines are added below without moving the view,
+            // so the user can keep reading what's on top and scroll down themselves.
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    // Everything that already happened this session.
+                    ForEach(model.sessionItems) { item in
+                        sessionItemView(item)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // The in-progress answer (streaming), not yet committed.
+                    if !model.answer.isEmpty {
+                        answerView(model.answer, contextLabel: model.contextLabel,
+                                   query: model.query)
+                    }
+                    // What is being said right now, not yet committed.
+                    if !model.liveThem.isEmpty || !model.liveMe.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if !model.liveThem.isEmpty { speechLine(.them, model.liveThem, live: true) }
+                            if !model.liveMe.isEmpty { speechLine(.me, model.liveMe, live: true) }
+                        }
+                    }
+                    if !model.status.isEmpty {
+                        Text(model.status).font(.caption).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-                // Grow with the window: the box takes whatever height the user
-                // has dragged, down to a readable minimum.
-                .frame(minHeight: 120, maxHeight: .infinity)
-                // Throttle auto-scroll: only when the number of items changes or
-                // the streaming text grows by a chunk — not on every token (which
-                // triggers "update multiple times per frame").
-                .onChange(of: model.sessionItems.count) {
-                    withAnimation(.none) { proxy.scrollTo("bottom") }
-                }
-                .onChange(of: model.answer.count / 40) {
-                    withAnimation(.none) { proxy.scrollTo("bottom") }
-                }
-                .onChange(of: (model.liveThem.count + model.liveMe.count) / 40) {
-                    withAnimation(.none) { proxy.scrollTo("bottom") }
-                }
-                .onChange(of: transcriptLength / 40) {
-                    withAnimation(.none) { proxy.scrollTo("bottom") }
-                }
-                .onChange(of: model.status) {
-                    withAnimation(.none) { proxy.scrollTo("bottom") }
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            // Grow with the window: the box takes whatever height the user
+            // has dragged, down to a readable minimum.
+            .frame(minHeight: 120, maxHeight: .infinity)
         }
-    }
-
-    /// Length of the newest transcript block, so the view follows it as it grows.
-    private var transcriptLength: Int {
-        guard case .transcript(let turns)? = model.sessionItems.last?.kind else { return 0 }
-        return turns.reduce(0) { $0 + $1.text.count }
     }
 
     @ViewBuilder
