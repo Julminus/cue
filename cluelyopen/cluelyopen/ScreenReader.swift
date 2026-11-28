@@ -47,11 +47,15 @@ final class ScreenReader {
 
         let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter,
                                                                  configuration: config)
-        return try Self.recognizeText(in: cgImage)
+        // Recognising a full Retina screen takes a noticeable moment; doing it
+        // off the main thread keeps the overlay responsive meanwhile.
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.recognizeText(in: cgImage)
+        }.value
     }
 
     /// Run Vision text recognition and join results in reading order.
-    private static func recognizeText(in cgImage: CGImage) throws -> String {
+    nonisolated private static func recognizeText(in cgImage: CGImage) throws -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true

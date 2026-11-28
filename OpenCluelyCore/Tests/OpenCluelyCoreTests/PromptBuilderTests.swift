@@ -29,3 +29,28 @@ private let general = Mode(id: "general", name: "General", systemPrompt: "")
     let p = PromptBuilder.build(mode: coding, userText: "q", contextText: "")
     #expect(p.user == "q")
 }
+
+@Test func transcriptContextExplainsTheSpeakerLabels() {
+    let p = PromptBuilder.build(mode: general, userText: "Answer the latest question.",
+                                contextText: "Them: What is a hash map?\nMe: Good question.",
+                                contextKind: .transcript)
+    #expect(p.user.contains("Them: What is a hash map?"))
+    #expect(p.user.contains("\"Them:\""))
+    // …and which lines are Cue's own earlier answers.
+    #expect(p.user.contains("\"Cue:\""))
+    #expect(p.user.contains("microphone"))
+    #expect(p.user.contains("Answer the latest question."))
+}
+
+@Test func screenContextIsLabelledAsOCR() {
+    let p = PromptBuilder.build(mode: general, userText: "Solve it.",
+                                contextText: "Two Sum: given an array…", contextKind: .screen)
+    #expect(p.user.contains("OCR"))
+    #expect(p.user.contains("Two Sum: given an array…"))
+}
+
+/// The overlay shows Markdown, not LaTeX: `$O(n)$` would appear exactly as typed.
+@Test func asksForPlainTextMaths() {
+    let p = PromptBuilder.build(mode: general, userText: "What is the complexity of quicksort?", contextText: nil)
+    #expect(p.system.contains("never LaTeX"))
+}

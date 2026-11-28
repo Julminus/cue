@@ -15,6 +15,9 @@ final class HotkeyManager {
         var toggleOverlay: () -> Void = {}
         var answer: () -> Void = {}
         var move: (_ dx: CGFloat, _ dy: CGFloat) -> Void = { _, _ in }
+        /// Whether the overlay is on screen. While it is hidden only the toggle
+        /// shortcut is claimed, so ⌘↩ and ⌘-arrows work normally in other apps.
+        var isOverlayVisible: () -> Bool = { true }
     }
 
     private let handlers: Handlers
@@ -109,8 +112,13 @@ final class HotkeyManager {
         guard onlyCommand else { return false }
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        if keyCode == 42 {   // \
+            DispatchQueue.main.async { self.handlers.toggleOverlay() }
+            return true
+        }
+        // With the overlay hidden, leave every other shortcut to the frontmost app.
+        guard handlers.isOverlayVisible() else { return false }
         switch keyCode {
-        case 42:  DispatchQueue.main.async { self.handlers.toggleOverlay() }; return true   // \
         case 36, 76: DispatchQueue.main.async { self.handlers.answer() }; return true        // return / enter
         case 126: DispatchQueue.main.async { self.handlers.move(0, self.moveStep) }; return true   // up
         case 125: DispatchQueue.main.async { self.handlers.move(0, -self.moveStep) }; return true  // down

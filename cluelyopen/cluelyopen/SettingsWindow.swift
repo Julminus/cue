@@ -2,7 +2,8 @@
 //  SettingsWindow.swift
 //  cluelyopen
 //
-//  Tabbed settings: General (models), Modes (coding personas), About.
+//  Tabbed settings: Provider (where answers come from, and which model),
+//  Speech (Listen), Modes (coding personas), Materials, Permissions, About.
 //
 
 import AppKit
@@ -13,61 +14,95 @@ import OpenCluelyCore
 struct SettingsRoot: View {
     let settings: OpenCluelyCore.Settings
     let modes: ModesManager
-    let installedModels: [String]
     let permissions: PermissionsManager
-    var onProviderChanged: () -> Void = {}
+    /// Whisper models bundled in the app, e.g. ["base.en"].
+    let whisperModels: [String]
+    /// Called when the provider, key or model changed, so the overlay can follow.
+    var onChange: () -> Void = {}
 
-    @State private var textModel: String
-    @State private var visionModel: String
-    @State private var whisperModel: String
-    @State private var activeModeID: String
-    @State private var materials: String
     @State private var provider: Provider
     @State private var apiKey: String
+    @State private var textModel: String
+    /// Empty = "use the answer model" (cloud providers only).
+    @State private var visionModel: String
+    @State private var customModel = ""
+    @State private var localThinking: Bool
+
+    // What the selected provider says it offers.
+    @State private var catalog: [ModelInfo] = []
+    @State private var catalogNote = ""
+    @State private var loadingCatalog = false
+    @State private var reloadToken = 0
+
+    @State private var whisperModel: String
+    @State private var speechLanguage: String
+    @State private var captureMicrophone: Bool
+    @State private var autoAnswer: Bool
+
+    @State private var activeModeID: String
+    @State private var materials: String
 
     @State private var hasScreen = false
     @State private var hasAccess = false
+    @State private var hasMicrophone = false
     private let ticker = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
-    init(settings: OpenCluelyCore.Settings, modes: ModesManager, installedModels: [String],
-         permissions: PermissionsManager, onProviderChanged: @escaping () -> Void = {}) {
+    init(settings: OpenCluelyCore.Settings, modes: ModesManager, permissions: PermissionsManager,
+         whisperModels: [String], onChange: @escaping () -> Void = {}) {
         self.settings = settings
         self.modes = modes
-        self.installedModels = installedModels
         self.permissions = permissions
-        self.onProviderChanged = onProviderChanged
+        self.whisperModels = whisperModels
+        self.onChange = onChange
+
+        let provider = settings.provider
+        _provider = State(initialValue: provider)
+        _apiKey = State(initialValue: settings.apiKey(for: provider))
         _textModel = State(initialValue: settings.textModel)
-        _visionModel = State(initialValue: settings.visionModel)
-        _whisperModel = State(initialValue: settings.whisperModel)
+        _visionModel = State(initialValue: Self.visionSelection(settings, provider))
+        _localThinking = State(initialValue: settings.localModelThinking)
+
+        let whisper = whisperModels.contains(settings.whisperModel) ? settings.whisperModel
+                                                                    : (whisperModels.first ?? settings.whisperModel)
+        _whisperModel = State(initialValue: whisper)
+        _speechLanguage = State(initialValue: settings.speechLanguage)
+        _captureMicrophone = State(initialValue: settings.captureMicrophone)
+        _autoAnswer = State(initialValue: settings.autoAnswer)
+
         _activeModeID = State(initialValue: modes.activeMode.id)
         _materials = State(initialValue: settings.referenceMaterials)
-        _provider = State(initialValue: settings.provider)
-        _apiKey = State(initialValue: settings.apiKey(for: settings.provider))
     }
 
-    private let whisperOptions = ["base.en", "small.en", "medium.en"]
+    /// What the vision picker should show: for cloud providers an unset vision
+    /// model means "same as the answer model", shown as the empty selection.
+    private static func visionSelection(_ settings: OpenCluelyCore.Settings, _ provider: Provider) -> String {
+        provider == .ollama ? settings.visionModel(for: .ollama)
+                            : (settings.chosenVisionModel(for: provider) ?? "")
+    }
 
     var body: some View {
         TabView {
             providerTab.tabItem { Label("Provider", systemImage: "cloud") }
-            generalTab.tabItem { Label("General", systemImage: "gearshape") }
+            speechTab.tabItem { Label("Speech", systemImage: "waveform") }
             modesTab.tabItem { Label("Modes", systemImage: "person.crop.rectangle.stack") }
             materialsTab.tabItem { Label("Materials", systemImage: "doc.text") }
             permissionsTab.tabItem { Label("Permissions", systemImage: "lock.shield") }
             aboutTab.tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(minWidth: 620, idealWidth: 640, minHeight: 480, idealHeight: 500)
-        .onReceive(ticker) { _ in
-            hasScreen = permissions.hasScreenRecording
-            hasAccess = permissions.hasAccessibility
-        }
-        .onAppear {
-            hasScreen = permissions.hasScreenRecording
-            hasAccess = permissions.hasAccessibility
-        }
+        .frame(minWidth: 620, idealWidth: 640, minHeight: 480, idealHeight: 520)
+        .onReceive(ticker) { _ in refreshPermissions() }
+        .onAppear(perform: refreshPermissions)
     }
 
-    // MARK: Provider (local vs BYOK cloud)
+    private func refreshPermissions() {
+        hasScreen = permissions.hasScreenRecording
+        hasAccess = permissions.hasAccessibility
+        hasMicrophone = permissions.hasMicrophone
+        // The bolt on the overlay switches this too, while this window is open.
+        if autoAnswer != settings.autoAnswer { autoAnswer = settings.autoAnswer }
+    }
+
+    // MARK: Provider (local vs BYOK cloud) and its models
 
     private var providerTab: some View {
         Form {
@@ -78,14 +113,16 @@ struct SettingsRoot: View {
                     }
                 }
                 .onChange(of: provider) { _, new in
+                    // Each provider has its own key and its own models; show the
+                    // ones saved for the provider just selected.
                     settings.provider = new
-                    // Load this provider's saved key + sensible default models.
                     apiKey = settings.apiKey(for: new)
-                    if !installedModels.contains(textModel) || new != .ollama {
-                        textModel = new.defaultTextModel; settings.textModel = textModel
-                        visionModel = new.defaultVisionModel; settings.visionModel = visionModel
-                    }
-                    onProviderChanged()
+                    textModel = settings.textModel
+                    visionModel = Self.visionSelection(settings, new)
+                    customModel = ""
+                    catalog = []
+                    catalogNote = ""
+                    onChange()
                 }
                 Text(provider == .ollama
                      ? "Runs 100% locally via Ollama. No key, no cloud, fully private."
@@ -96,22 +133,121 @@ struct SettingsRoot: View {
             if provider.needsAPIKey {
                 Section("\(provider.displayName) API key") {
                     SecureField("Paste your API key", text: $apiKey)
-                        .onChange(of: apiKey) { _, new in
-                            settings.setAPIKey(new, for: provider)
-                            onProviderChanged()
-                        }
+                        .onChange(of: apiKey) { _, new in settings.setAPIKey(new, for: provider) }
                     Text(keyHint)
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Section("Models") {
-                    TextField("Text model", text: $textModel)
-                        .onChange(of: textModel) { settings.textModel = $1 }
-                    TextField("Vision model", text: $visionModel)
-                        .onChange(of: visionModel) { settings.visionModel = $1 }
+            }
+
+            Section("Models") {
+                Picker("Answers", selection: $textModel) {
+                    ForEach(textOptions, id: \.self) { Text($0).tag($0) }
+                }
+                .onChange(of: textModel) { _, new in
+                    settings.textModel = new
+                    onChange()
+                }
+
+                Picker("Screenshots & images", selection: $visionModel) {
+                    if provider != .ollama { Text("Same as answers").tag("") }
+                    ForEach(visionOptions, id: \.self) { Text($0).tag($0) }
+                }
+                .onChange(of: visionModel) { _, new in settings.visionModel = new }
+
+                if provider.needsAPIKey {
+                    HStack {
+                        TextField("Other model ID", text: $customModel, prompt: Text("e.g. \(provider.defaultTextModel)"))
+                            .onSubmit(useCustomModel)
+                        Button("Use", action: useCustomModel)
+                            .disabled(customModel.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    if loadingCatalog { ProgressView().controlSize(.small) }
+                    Text(catalogStatus)
+                        .font(.caption)
+                        .foregroundStyle(catalogNote.isEmpty ? Color.secondary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Refresh") { reloadToken += 1 }.font(.caption)
+                }
+            }
+
+            if provider == .ollama {
+                Section("Reasoning models") {
+                    Toggle("Let reasoning models think before answering", isOn: $localThinking)
+                        .onChange(of: localThinking) { _, new in settings.localModelThinking = new }
+                    Text("Models such as qwen3 or deepseek-r1 can reason silently before they reply. Off (the default) they answer straight away; on they can be more accurate on hard problems, but the first word may take many seconds.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .formStyle(.grouped)
+        // Ask the provider what it offers — again whenever the provider or key changes.
+        .task(id: "\(provider.rawValue)|\(apiKey)|\(reloadToken)") { await loadCatalog() }
+    }
+
+    private var textOptions: [String] {
+        var options = catalog.map(\.id)
+        if !options.contains(textModel) { options.insert(textModel, at: 0) }
+        return options
+    }
+
+    private var visionOptions: [String] {
+        var options = catalog.filter(\.supportsVision).map(\.id)
+        if !visionModel.isEmpty, !options.contains(visionModel) { options.insert(visionModel, at: 0) }
+        return options
+    }
+
+    private var catalogStatus: String {
+        if !catalogNote.isEmpty { return catalogNote }
+        if loadingCatalog { return "Checking which models \(provider.shortName) offers…" }
+        if catalog.isEmpty { return "" }
+        if provider == .ollama, !catalog.contains(where: \.supportsVision) {
+            return "\(catalog.count) models installed, none can read images. For screenshots: ollama pull llava"
+        }
+        return provider == .ollama ? "\(catalog.count) models installed in Ollama."
+                                   : "\(catalog.count) models available with this key."
+    }
+
+    private func useCustomModel() {
+        let name = customModel.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return }
+        textModel = name
+        customModel = ""
+    }
+
+    private func loadCatalog() async {
+        let provider = provider
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Wait for a pause in typing rather than asking on every keystroke.
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        guard !Task.isCancelled else { return }
+
+        loadingCatalog = true
+        defer { loadingCatalog = false }
+        do {
+            let models = try await ModelCatalog.models(for: provider, apiKey: key)
+            guard !Task.isCancelled else { return }
+            catalog = models
+            catalogNote = provider == .ollama && models.isEmpty
+                ? "Ollama has no models installed. In Terminal: ollama pull qwen2.5-coder:7b" : ""
+            if provider == .ollama {
+                // A saved local model that isn't installed can't be used; show
+                // (and save) one that is.
+                let text = ModelCatalog.resolve(saved: textModel, in: models)
+                if text != textModel { textModel = text }
+                let vision = ModelCatalog.resolve(saved: visionModel, in: models, needsVision: true)
+                if vision != visionModel { visionModel = vision }
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            catalog = []
+            catalogNote = ErrorPresenter.message(for: error, provider: provider, model: textModel)
+        }
+        onChange()
     }
 
     private var keyHint: String {
@@ -123,37 +259,68 @@ struct SettingsRoot: View {
         }
     }
 
-    // MARK: General
+    // MARK: Speech (Listen)
 
-    private var generalTab: some View {
+    private static let languages: [(code: String, name: String)] = [
+        ("auto", "Detect automatically"), ("en", "English"), ("id", "Indonesian"), ("jw", "Javanese"),
+        ("ms", "Malay"), ("zh", "Chinese"), ("ja", "Japanese"), ("ko", "Korean"), ("hi", "Hindi"),
+        ("ar", "Arabic"), ("es", "Spanish"), ("fr", "French"), ("de", "German"), ("pt", "Portuguese"),
+        ("ru", "Russian"),
+    ]
+
+    private var speechTab: some View {
         Form {
-            Section("Text model (answers)") {
-                modelPicker(selection: $textModel) { settings.textModel = $0 }
-            }
-            Section("Vision model (screenshots)") {
-                modelPicker(selection: $visionModel) { settings.visionModel = $0 }
-            }
-            Section("Speech-to-text (Listen)") {
-                Picker("Whisper model", selection: $whisperModel) {
-                    ForEach(whisperOptions, id: \.self) { Text($0).tag($0) }
-                }
-                .onChange(of: whisperModel) { settings.whisperModel = $1 }
-                Text("Larger = more accurate but slower. Restart Listen to apply.")
+            Section("What Listen hears") {
+                Toggle("Also transcribe my microphone", isOn: $captureMicrophone)
+                    .onChange(of: captureMicrophone) { _, new in settings.captureMicrophone = new }
+                Text("Listen always transcribes the audio playing on this Mac — the other people in a call — shown as “Them”. With this on it also transcribes your own voice, shown as “Me”. Without headphones your microphone also picks up the speakers; that echo is recognised and left out.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Answering") {
+                Toggle("Answer automatically when they stop talking", isOn: $autoAnswer)
+                    .onChange(of: autoAnswer) { _, new in
+                        settings.autoAnswer = new
+                        onChange()
+                    }
+                Text("While Listen is on, Cue asks for an answer the moment the other side finishes speaking — no need to press ⌘↩. A bare “okay” or “got it” is ignored, and if the model finds nothing to answer it shows nothing. An answer you are reading is never cut short by a newer one; they follow one another. With a cloud provider this sends the conversation so far to it each time they stop, not only when you ask. The bolt on the overlay switches it too.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Speech recognition") {
+                if whisperModels.isEmpty {
+                    Text("No speech model is bundled with the app. Download ggml-base.en.bin into cluelyopen/cluelyopen/ (see the README) and build again.")
+                        .font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Picker("Whisper model", selection: $whisperModel) {
+                        ForEach(whisperModels, id: \.self) { Text($0).tag($0) }
+                    }
+                    .onChange(of: whisperModel) { _, new in settings.whisperModel = new }
+
+                    if WhisperEngine.isMultilingual(whisperModel) {
+                        Picker("Spoken language", selection: $speechLanguage) {
+                            ForEach(Self.languages, id: \.code) { Text($0.name).tag($0.code) }
+                        }
+                        .onChange(of: speechLanguage) { _, new in settings.speechLanguage = new }
+                    }
+                }
+                Text(speechHint)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)
     }
 
-    /// A picker over installed Ollama models, with the current value pinned in
-    /// even if it isn't currently installed.
-    private func modelPicker(selection: Binding<String>, onSet: @escaping (String) -> Void) -> some View {
-        var options = installedModels
-        if !options.contains(selection.wrappedValue) { options.insert(selection.wrappedValue, at: 0) }
-        return Picker("Model", selection: selection) {
-            ForEach(options, id: \.self) { Text($0).tag($0) }
+    private var speechHint: String {
+        var hint = "Only models bundled into the app are listed. Larger models are more accurate but slower. Changes apply the next time you start Listen."
+        if !whisperModels.isEmpty, !WhisperEngine.isMultilingual(whisperModel) {
+            hint += " “\(whisperModel)” understands English only — for other languages add a multilingual model such as ggml-small.bin (see the README)."
         }
-        .onChange(of: selection.wrappedValue) { _, new in onSet(new) }
+        return hint
     }
 
     // MARK: Modes
@@ -238,7 +405,7 @@ struct SettingsRoot: View {
     // MARK: Permissions
 
     private var permissionsTab: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("Permissions").font(.title3).bold()
             Text("Cue uses these macOS permissions. Everything runs locally — these only gate OS capabilities.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -249,6 +416,12 @@ struct SettingsRoot: View {
                 subtitle: "Captures meeting audio, reads your screen, and takes screenshots.",
                 granted: hasScreen,
                 open: { permissions.openScreenRecordingSettings() }
+            )
+            permissionRow(
+                title: "Microphone",
+                subtitle: "Lets Listen transcribe your own voice as well as the meeting.",
+                granted: hasMicrophone,
+                open: { permissions.requestMicrophone() }
             )
             permissionRow(
                 title: "Accessibility",
@@ -277,10 +450,10 @@ struct SettingsRoot: View {
             VStack(alignment: .trailing, spacing: 2) {
                 Text(granted ? "Granted" : "Not granted")
                     .font(.caption).foregroundStyle(granted ? .green : .orange)
-                Button("Open Settings", action: open).font(.caption)
+                Button(granted ? "Open Settings" : "Grant…", action: open).font(.caption)
             }
         }
-        .padding(14)
+        .padding(12)
         .background(.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
     }
 
@@ -289,9 +462,9 @@ struct SettingsRoot: View {
     private var aboutTab: some View {
         VStack(spacing: 10) {
             Text("Cue").font(.largeTitle).bold()
-            Text("Free, open-source, 100% local interview assistant.")
+            Text("Free, open-source interview assistant that runs on your Mac.")
                 .foregroundStyle(.secondary)
-            Text("All inference runs on your Mac via Ollama + whisper.cpp. No accounts, no cloud, no keys.")
+            Text("Speech recognition (whisper.cpp) and screen reading always run on-device. Answers come from a local Ollama model, or — if you choose one in Provider — from a cloud model using your own API key.")
                 .font(.caption).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Divider().padding(.vertical, 6)
@@ -307,24 +480,28 @@ struct SettingsRoot: View {
 final class SettingsWindowController {
     private var window: NSWindow?
 
-    func show(settings: OpenCluelyCore.Settings, modes: ModesManager, installedModels: [String],
-              permissions: PermissionsManager, onProviderChanged: @escaping () -> Void = {}) {
+    func show(settings: OpenCluelyCore.Settings, modes: ModesManager, permissions: PermissionsManager,
+              whisperModels: [String], onChange: @escaping () -> Void = {}) {
+        // Build the view afresh every time, so it always opens showing the
+        // current values (the model may have been changed from the overlay).
+        let root = SettingsRoot(settings: settings, modes: modes, permissions: permissions,
+                                whisperModels: whisperModels, onChange: onChange)
+        let controller = NSHostingController(rootView: root)
+
         if let window {
+            window.contentViewController = controller
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let root = SettingsRoot(settings: settings, modes: modes, installedModels: installedModels,
-                                permissions: permissions, onProviderChanged: onProviderChanged)
         // Let the hosting controller size the window to the SwiftUI content so
         // the window and the TabView agree on dimensions (otherwise the tab bar
         // overflows into the "Navigation Tab Bar" menu and the window mis-sizes).
-        let controller = NSHostingController(rootView: root)
         let w = NSWindow(contentViewController: controller)
         w.styleMask = [.titled, .closable]
         w.title = "Cue Settings"
         w.isReleasedWhenClosed = false
-        w.setContentSize(NSSize(width: 640, height: 500))
+        w.setContentSize(NSSize(width: 640, height: 520))
         w.center()
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

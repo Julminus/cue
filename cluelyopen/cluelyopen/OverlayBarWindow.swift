@@ -15,6 +15,8 @@ import SwiftUI
 final class OverlayBarWindow: NSPanel, NSWindowDelegate {
     /// Called whenever the user finishes resizing, so the size can be persisted.
     var onResize: ((NSSize) -> Void)?
+    /// Called when the user clicks into the bar (it becomes the key window).
+    var onBecomeKey: (() -> Void)?
 
     init(content: NSView) {
         super.init(
@@ -45,6 +47,11 @@ final class OverlayBarWindow: NSPanel, NSWindowDelegate {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func becomeKey() {
+        super.becomeKey()
+        onBecomeKey?()
+    }
 
     func windowDidEndLiveResize(_ notification: Notification) {
         onResize?(frame.size)

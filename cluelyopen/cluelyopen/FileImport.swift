@@ -8,6 +8,7 @@
 
 import AppKit
 import PDFKit
+import ImageIO
 import UniformTypeIdentifiers
 
 enum ImportedFile {
@@ -52,7 +53,7 @@ enum FileImport {
 
         // Image → vision.
         if let type, type.conforms(to: .image), let data = try? Data(contentsOf: url) {
-            return .image(data, name: name)
+            return .image(ImagePreparer.prepare(data), name: name)
         }
         // PDF → extract text.
         if url.pathExtension.lowercased() == "pdf", let doc = PDFDocument(url: url) {
@@ -65,5 +66,46 @@ enum FileImport {
             return .text(text, name: name)
         }
         return nil
+    }
+}
+
+/// Gets an image ready to send to a model: a format every provider accepts
+/// (PNG or JPEG — not HEIC, TIFF or WebP), no larger than the models can make
+/// use of, and the right way up. A full-resolution Retina screenshot or phone
+/// photo is otherwise several megabytes of upload for no gain in accuracy.
+enum ImagePreparer {
+    static func prepare(_ data: Data, maxDimension: Int = 2048) -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return data }
+
+        let sourceType = CGImageSourceGetType(source).flatMap { UTType($0 as String) }
+        let isPNG = sourceType == .png
+        let isJPEG = sourceType == .jpeg
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+
+        // Already fine as it is.
+        if (isPNG || isJPEG), orientation == 1, max(width, height) <= maxDimension, data.count <= 4_000_000 {
+            return data
+        }
+
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,   // apply EXIF rotation
+            kCGImageSourceThumbnailMaxPixelSize: min(maxDimension, max(width, height)),
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return data }
+
+        // Screenshots (PNG) stay PNG so text remains crisp; photos become JPEG.
+        let outputType: UTType = isPNG ? .png : .jpeg
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, outputType.identifier as CFString, 1, nil) else {
+            return data
+        }
+        let outputOptions: [CFString: Any] = isPNG ? [:] : [kCGImageDestinationLossyCompressionQuality: 0.88]
+        CGImageDestinationAddImage(destination, image, outputOptions as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return data }
+        return output as Data
     }
 }

@@ -2,12 +2,14 @@
 //  PermissionsManager.swift
 //  cluelyopen
 //
-//  Checks and helps request the two macOS permissions OpenCluely needs:
-//  Screen Recording (system audio + screen OCR/screenshot) and Accessibility
-//  (global hotkeys). Everything stays local; these just gate OS capabilities.
+//  Checks and helps request the macOS permissions Cue needs: Screen Recording
+//  (meeting audio + screen OCR/screenshot), Microphone (your own voice during
+//  Listen) and Accessibility (global hotkeys). Everything stays local; these
+//  just gate OS capabilities.
 //
 
 import AppKit
+import AVFoundation
 import CoreGraphics
 import ApplicationServices
 
@@ -17,6 +19,9 @@ final class PermissionsManager {
 
     /// Accessibility — required for global hotkeys.
     var hasAccessibility: Bool { AXIsProcessTrusted() }
+
+    /// Microphone — lets Listen transcribe the user's own voice.
+    var hasMicrophone: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
 
     /// Prompt for Screen Recording (shows the system dialog on first call).
     func requestScreenRecording() {
@@ -29,12 +34,26 @@ final class PermissionsManager {
         _ = AXIsProcessTrustedWithOptions(opts)
     }
 
+    /// Prompt for the microphone. macOS only shows its dialog the first time;
+    /// after a refusal the user has to flip the switch in System Settings.
+    func requestMicrophone() {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        } else {
+            openMicrophoneSettings()
+        }
+    }
+
     func openScreenRecordingSettings() {
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
     }
 
     func openAccessibilitySettings() {
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    }
+
+    func openMicrophoneSettings() {
+        open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
     }
 
     private func open(_ urlString: String) {

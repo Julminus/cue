@@ -7,15 +7,23 @@
 
 import SwiftUI
 import Combine
+import OpenCluelyCore
 
-/// One entry in a session's continuous log — either a Q&A exchange or a chunk
-/// of transcribed meeting audio.
+/// One entry in a session's continuous log — either a Q&A exchange or a
+/// stretch of transcribed conversation.
 struct SessionItem: Identifiable {
-    enum Kind { case exchange(query: String, answer: String, contextLabel: String)
-                case transcript(String) }
-    let id = UUID()
-    let kind: Kind
+    enum Kind {
+        case exchange(query: String, answer: String, contextLabel: String)
+        case transcript([TranscriptTurn])
+    }
+    let id: UUID
+    var kind: Kind
     let time = Date()
+
+    init(id: UUID = UUID(), kind: Kind) {
+        self.id = id
+        self.kind = kind
+    }
 }
 
 /// A finished (archived) session, browsable from History.
@@ -33,34 +41,49 @@ struct ArchivedSession: Identifiable {
 
 /// Holds the live overlay state, the CURRENT session's log, and archived sessions.
 final class AnswerModel: ObservableObject {
-    // Live streaming state (the in-progress answer / transcript).
+    // Live streaming state (the in-progress answer).
     @Published var query: String = ""
     @Published var answer: String = ""
     @Published var status: String = ""
-    @Published var liveTranscript: String = ""
     @Published var contextLabel: String = ""
+
+    /// What is typed in the input field. Lives here (not in the view) so the
+    /// global ⌘↩ shortcut can send it too.
+    @Published var draft: String = ""
+
+    // Listen: what each side is saying right now (replaced as recognition
+    // improves, then cleared when the phrase is committed to the session log).
+    @Published var listening: Bool = false
+    @Published var liveThem: String = ""
+    @Published var liveMe: String = ""
 
     // Session state.
     @Published var sessionActive: Bool = false
     @Published var sessionItems: [SessionItem] = []   // current session's log
     @Published var archived: [ArchivedSession] = []   // past sessions (History)
     private var sessionStart = Date()
+    private var nextTurnID = 0
 
     // Feature / UI state.
-    @Published var listening: Bool = false
     @Published var invisible: Bool = false
+    /// Whether Listen answers by itself when the other side stops talking.
+    @Published var autoAnswer: Bool = false
+    @Published var providerName: String = ""
     @Published var availableModels: [String] = []
     @Published var currentModel: String = ""
+    /// Shown in the model menu when there is nothing to list (and why).
+    @Published var modelsNote: String = ""
     @Published var collapsed: Bool = false
     @Published var showHistory: Bool = false
 
     /// True when there's anything to show in the current session's box.
     var hasConversation: Bool {
-        sessionActive && (!sessionItems.isEmpty || !answer.isEmpty
-                          || !liveTranscript.isEmpty || !status.isEmpty)
+        sessionActive && (!sessionItems.isEmpty || !answer.isEmpty || !status.isEmpty
+                          || listening || !liveThem.isEmpty || !liveMe.isEmpty)
     }
 
     var placeholder: String {
+        if listening, autoAnswer { return "Ask about the conversation — answers appear by themselves" }
         if listening { return "Ask about the conversation, or ⌘↩ for Answer" }
         if !sessionItems.isEmpty { return "Ask follow-up" }
         return "Ask anything, or ⌘↩ for Answer"
@@ -85,10 +108,26 @@ final class AnswerModel: ObservableObject {
                                                         contextLabel: contextLabel)))
     }
 
-    /// Append a chunk of transcribed audio to the current session log.
-    func addTranscript(_ text: String) {
+    /// Append a finished phrase of the conversation. Consecutive phrases grow
+    /// one transcript block (joining back-to-back phrases by the same speaker);
+    /// a Q&A in between starts a new block, so the log stays in order.
+    func appendUtterance(_ text: String, speaker: Speaker) {
         startSessionIfNeeded()
-        sessionItems.append(SessionItem(kind: .transcript(text)))
+        if let last = sessionItems.indices.last, case .transcript(var turns) = sessionItems[last].kind {
+            if let lastTurn = turns.indices.last, turns[lastTurn].speaker == speaker {
+                turns[lastTurn].text += " " + text
+            } else {
+                turns.append(makeTurn(text, speaker))
+            }
+            sessionItems[last].kind = .transcript(turns)
+        } else {
+            sessionItems.append(SessionItem(kind: .transcript([makeTurn(text, speaker)])))
+        }
+    }
+
+    private func makeTurn(_ text: String, _ speaker: Speaker) -> TranscriptTurn {
+        nextTurnID += 1
+        return TranscriptTurn(id: nextTurnID, speaker: speaker, text: text)
     }
 
     /// End the session: archive it, clear the live state, ready for a fresh one.
@@ -99,24 +138,73 @@ final class AnswerModel: ObservableObject {
         }
         sessionActive = false
         sessionItems = []
-        query = ""; answer = ""; status = ""; liveTranscript = ""; contextLabel = ""
+        query = ""; answer = ""; status = ""; contextLabel = ""
+        liveThem = ""; liveMe = ""
         listening = false
+    }
+}
+
+/// Live state of the two Listen sources, shown as small meters while listening
+/// so it is obvious whether audio is actually arriving. Kept separate from
+/// `AnswerModel` because it changes many times a second.
+final class AudioLevels: ObservableObject {
+    enum SourceState: Equatable {
+        case off
+        case starting
+        case on
+        /// Couldn't start yet, but still trying (reason shown as a tooltip) —
+        /// e.g. macOS offers no display while the screen is locked.
+        case retrying(String)
+        /// Not capturing, with the reason (shown as a tooltip).
+        case unavailable(String)
+    }
+
+    @Published var system: Float = 0
+    @Published var microphone: Float = 0
+    @Published var systemState: SourceState = .off
+    @Published var microphoneState: SourceState = .off
+
+    func record(_ chunk: AudioChunk) {
+        let value = Self.meter(chunk.samples)
+        switch chunk.speaker {
+        case .them: system = value
+        case .me: microphone = value
+        }
+    }
+
+    func reset() {
+        system = 0
+        microphone = 0
+        systemState = .off
+        microphoneState = .off
+    }
+
+    /// Loudness on a 0…1 scale that matches how loud it sounds
+    /// (decibels: −60 dB and below → 0, −12 dB and above → 1).
+    static func meter(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        let meanSquare = samples.reduce(Float(0)) { $0 + $1 * $1 } / Float(samples.count)
+        guard meanSquare > 0 else { return 0 }
+        let decibels = 10 * log10(meanSquare)
+        return min(1, max(0, (decibels + 60) / 48))
     }
 }
 
 /// The translucent command bar: an input row plus a toolbar row of feature icons.
 struct OverlayBarView: View {
     @ObservedObject var model: AnswerModel
-    @State private var input: String = ""
+    let levels: AudioLevels
     @State private var hoverTip: String = ""   // custom tooltip (reliable on overlay panel)
 
     var onSubmit: (String) -> Void
     var onToggleListen: () -> Void
+    var onToggleAutoAnswer: () -> Void
     var onToggleInvisible: () -> Void
     var onReadScreen: () -> Void
     var onScreenshot: () -> Void
     var onUploadFile: () -> Void
     var onSelectModel: (String) -> Void
+    var onRefreshModels: () -> Void
     var onEndSession: () -> Void
     var onOpenSettings: () -> Void
     @State private var openedSession: ArchivedSession?
@@ -148,10 +236,13 @@ struct OverlayBarView: View {
 
     private var conversationBox: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // Session header with an End Session button.
-            HStack {
+            // Session header: listening meters (when on) and an End Session button.
+            HStack(spacing: 8) {
                 Circle().fill(.green).frame(width: 7, height: 7)
                 Text("Session").font(.caption).foregroundStyle(.secondary)
+                if model.listening {
+                    ListeningStrip(levels: levels)
+                }
                 Spacer()
                 Button(action: onEndSession) {
                     Label("End", systemImage: "stop.circle")
@@ -174,12 +265,17 @@ struct OverlayBarView: View {
                             answerView(model.answer, contextLabel: model.contextLabel,
                                        query: model.query)
                         }
-                        // The live transcript while listening.
-                        if model.listening && !model.liveTranscript.isEmpty {
-                            transcriptView(model.liveTranscript, live: true)
+                        // What is being said right now, not yet committed.
+                        if !model.liveThem.isEmpty || !model.liveMe.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if !model.liveThem.isEmpty { speechLine(.them, model.liveThem, live: true) }
+                                if !model.liveMe.isEmpty { speechLine(.me, model.liveMe, live: true) }
+                            }
                         }
                         if !model.status.isEmpty {
                             Text(model.status).font(.caption).foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }
@@ -197,11 +293,23 @@ struct OverlayBarView: View {
                 .onChange(of: model.answer.count / 40) {
                     withAnimation(.none) { proxy.scrollTo("bottom") }
                 }
-                .onChange(of: model.liveTranscript.count / 40) {
+                .onChange(of: (model.liveThem.count + model.liveMe.count) / 40) {
+                    withAnimation(.none) { proxy.scrollTo("bottom") }
+                }
+                .onChange(of: transcriptLength / 40) {
+                    withAnimation(.none) { proxy.scrollTo("bottom") }
+                }
+                .onChange(of: model.status) {
                     withAnimation(.none) { proxy.scrollTo("bottom") }
                 }
             }
         }
+    }
+
+    /// Length of the newest transcript block, so the view follows it as it grows.
+    private var transcriptLength: Int {
+        guard case .transcript(let turns)? = model.sessionItems.last?.kind else { return 0 }
+        return turns.reduce(0) { $0 + $1.text.count }
     }
 
     @ViewBuilder
@@ -209,18 +317,26 @@ struct OverlayBarView: View {
         switch item.kind {
         case .exchange(let q, let a, let ctx):
             answerView(a, contextLabel: ctx, query: q)
-        case .transcript(let t):
-            transcriptView(t, live: false)
+        case .transcript(let turns):
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(turns) { turn in speechLine(turn.speaker, turn.text, live: false) }
+            }
         }
     }
 
-    private func transcriptView(_ text: String, live: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Image(systemName: "waveform").font(.caption).foregroundStyle(.blue)
-                Text(live ? "Live transcript" : "Transcript").font(.caption).foregroundStyle(.secondary)
-            }
-            Text(text).font(.callout).textSelection(.enabled)
+    /// One line of the conversation: who spoke, then what they said. Live
+    /// (still being spoken) text is dimmed until it is committed.
+    private func speechLine(_ speaker: Speaker, _ text: String, live: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(speaker.label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(speaker == .them ? Color.blue : Color.green)
+                .frame(width: 36, alignment: .leading)
+            Text(text)
+                .font(.callout)
+                .italic(live)
+                .foregroundStyle(live ? .secondary : .primary)
+                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -231,15 +347,14 @@ struct OverlayBarView: View {
                 Text(query)
                     .font(.callout)
                     .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(.blue.opacity(0.85), in: Capsule())
+                    .background(.blue.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
             if !contextLabel.isEmpty {
                 Text(contextLabel).font(.caption).foregroundStyle(.secondary)
             }
-            Text(answer).font(.callout).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            AnswerText(text: answer)
             Button {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(answer, forType: .string)
@@ -299,7 +414,7 @@ struct OverlayBarView: View {
 
     private var inputRow: some View {
         HStack(spacing: 8) {
-            TextField(model.placeholder, text: $input)
+            TextField(model.placeholder, text: $model.draft)
                 .textFieldStyle(.plain)
                 .font(.body)
                 .onSubmit(submit)
@@ -328,8 +443,15 @@ struct OverlayBarView: View {
             // Listen — waveform, blue + filled when active.
             iconButton(model.listening ? "waveform.circle.fill" : "waveform",
                        active: model.listening, activeColor: .blue,
-                       tip: model.listening ? "Stop listening" : "Listen to meeting audio",
+                       tip: model.listening ? "Stop listening" : "Listen to the meeting and your microphone",
                        action: onToggleListen)
+
+            // Auto-answer — while listening, answer as soon as they stop talking.
+            iconButton(model.autoAnswer ? "bolt.fill" : "bolt.slash",
+                       active: model.autoAnswer, activeColor: .yellow,
+                       tip: model.autoAnswer ? "Auto-answer is on: answers when they stop talking — click to turn off"
+                                             : "Auto-answer is off — click to answer whenever they stop talking",
+                       action: onToggleAutoAnswer)
 
             // Read Screen — a text-viewfinder (distinct from the invisibility eye).
             iconButton("text.viewfinder", active: false, activeColor: .primary,
@@ -355,7 +477,7 @@ struct OverlayBarView: View {
 
             // Settings.
             iconButton("slider.horizontal.3", active: false, activeColor: .primary,
-                       tip: "Settings — models & modes", action: onOpenSettings)
+                       tip: "Settings — provider, models & modes", action: onOpenSettings)
 
             Spacer()
 
@@ -368,17 +490,33 @@ struct OverlayBarView: View {
                     .transition(.opacity)
             }
 
-            // Model picker.
+            // Model picker — lists the models of the ACTIVE provider only.
             Menu {
-                if model.availableModels.isEmpty {
-                    Text("No models — run: ollama pull llama3.2")
+                if !model.providerName.isEmpty {
+                    Section(model.providerName) {
+                        if model.availableModels.isEmpty {
+                            Text(model.modelsNote.isEmpty ? "No models found" : model.modelsNote)
+                        }
+                        ForEach(model.availableModels, id: \.self) { name in
+                            Button {
+                                onSelectModel(name)
+                            } label: {
+                                if name == model.currentModel {
+                                    Label(name, systemImage: "checkmark")
+                                } else {
+                                    Text(name)
+                                }
+                            }
+                        }
+                    }
                 }
-                ForEach(model.availableModels, id: \.self) { name in
-                    Button(name) { onSelectModel(name) }
-                }
+                Divider()
+                Button("Refresh list", action: onRefreshModels)
+                Button("Change provider…", action: onOpenSettings)
             } label: {
                 Label(model.currentModel.isEmpty ? "Model" : model.currentModel, systemImage: "cpu")
                     .labelStyle(.titleAndIcon).font(.caption)
+                    .lineLimit(1)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -404,9 +542,129 @@ struct OverlayBarView: View {
     }
 
     private func submit() {
-        let q = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
-        input = ""
+        model.draft = ""
         onSubmit(q)
+    }
+}
+
+// MARK: - Listening meters
+
+/// Two tiny meters next to "Session" while listening: one for the meeting
+/// audio, one for the microphone. They move when sound arrives, and show a
+/// warning icon (with the reason on hover) for a source that isn't capturing.
+private struct ListeningStrip: View {
+    @ObservedObject var levels: AudioLevels
+
+    var body: some View {
+        HStack(spacing: 10) {
+            meter("speaker.wave.2.fill", unavailableIcon: "speaker.slash.fill",
+                  name: "Meeting audio", level: levels.system, state: levels.systemState)
+            meter("mic.fill", unavailableIcon: "mic.slash.fill",
+                  name: "Microphone", level: levels.microphone, state: levels.microphoneState)
+        }
+        .padding(.leading, 4)
+    }
+
+    @ViewBuilder
+    private func meter(_ icon: String, unavailableIcon: String, name: String,
+                       level: Float, state: AudioLevels.SourceState) -> some View {
+        switch state {
+        case .on:
+            HStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 9)).foregroundStyle(.secondary)
+                HStack(spacing: 1.5) {
+                    ForEach(0 ..< 5, id: \.self) { bar in
+                        Capsule()
+                            .fill(level > Float(bar) / 5 + 0.05 ? Color.green : Color.secondary.opacity(0.3))
+                            .frame(width: 2.5, height: 9)
+                    }
+                }
+            }
+            .help("\(name): listening")
+        case .starting:
+            Image(systemName: icon).font(.system(size: 9)).foregroundStyle(.secondary.opacity(0.5))
+                .help("\(name): starting…")
+        case .retrying(let reason):
+            Image(systemName: icon).font(.system(size: 9)).foregroundStyle(.orange.opacity(0.8))
+                .help("\(name) \(reason)")
+        case .unavailable(let reason):
+            Image(systemName: unavailableIcon).font(.system(size: 9)).foregroundStyle(.orange)
+                .help("\(name): \(reason)")
+        case .off:
+            EmptyView()
+        }
+    }
+}
+
+// MARK: - Answer rendering
+
+/// Renders a model's answer: fenced code blocks in a monospaced box, everything
+/// else as text with inline Markdown (**bold**, `code`, links) applied. Works on
+/// a half-finished answer too, so it can be used while the text streams in.
+private struct AnswerText: View {
+    let text: String
+
+    private enum Block {
+        case prose(String)
+        case code(String)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(Self.blocks(in: text).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .prose(let prose):
+                    Text(Self.inlineMarkdown(prose))
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .code(let code):
+                    Text(code)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 7))
+                }
+            }
+        }
+    }
+
+    /// Split on ``` fences. An unclosed fence (mid-stream) runs to the end.
+    private static func blocks(in text: String) -> [Block] {
+        var blocks: [Block] = []
+        var current: [Substring] = []
+        var inCode = false
+
+        func flush() {
+            let joined = current.joined(separator: "\n")
+            current.removeAll()
+            if inCode {
+                if !joined.isEmpty { blocks.append(.code(joined)) }
+            } else {
+                let trimmed = joined.trimmingCharacters(in: .newlines)
+                if !trimmed.isEmpty { blocks.append(.prose(trimmed)) }
+            }
+        }
+
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                flush()
+                inCode.toggle()
+            } else {
+                current.append(line)
+            }
+        }
+        flush()
+        return blocks
+    }
+
+    private static func inlineMarkdown(_ prose: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible)
+        return (try? AttributedString(markdown: prose, options: options)) ?? AttributedString(prose)
     }
 }

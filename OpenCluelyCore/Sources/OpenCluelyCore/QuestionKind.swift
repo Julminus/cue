@@ -20,6 +20,19 @@ public enum QuestionKind: Equatable {
         }
     }
 
+    /// Style directive for when the question itself is buried in the context
+    /// (a transcript, a screenshot, the screen) rather than typed by the user:
+    /// keyword-matching a canned instruction would say nothing about the real
+    /// question, so the model is asked to recognise its type and adapt.
+    public static let adaptiveDirective = """
+        First work out what is actually being asked, then answer in the matching style. \
+        Coding or algorithm problem: give a correct, idiomatic solution in code, then its time and space complexity. \
+        Behavioral, resume or project question: answer conversationally in the first person, as the candidate \
+        speaking in the interview, drawing on the reference material about the user; no code. \
+        Conceptual question: explain clearly and concisely, with a short code example only if it genuinely helps. \
+        Lead with the answer itself, not with a restatement of the question.
+        """
+
     /// Classify from the question text using simple keyword heuristics (works on
     /// small local models without an extra LLM call).
     public static func classify(_ text: String) -> QuestionKind {

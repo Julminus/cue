@@ -33,21 +33,117 @@ public final class Settings {
         self.defaultVisionModel = Self.defaultVision(for: tier)
     }
 
+    // MARK: - Models
+    //
+    // Model names are stored PER PROVIDER. A model name only means something to
+    // the provider it belongs to ("qwen3:4b" is an Ollama model, "gemini-2.5-flash"
+    // a Gemini one), so each provider remembers its own choice and switching
+    // providers can never leave one provider pointed at another's model.
+
+    /// The text model for the active provider.
     public var textModel: String {
-        get { store.string(forKey: "textModel") ?? defaultTextModel }
-        set { store.setString(newValue, forKey: "textModel") }
+        get { textModel(for: provider) }
+        set { setTextModel(newValue, for: provider) }
     }
+
+    /// The vision model for the active provider.
     public var visionModel: String {
-        get { store.string(forKey: "visionModel") ?? defaultVisionModel }
-        set { store.setString(newValue, forKey: "visionModel") }
+        get { visionModel(for: provider) }
+        set { setVisionModel(newValue, for: provider) }
     }
+
+    public func textModel(for provider: Provider) -> String {
+        if let saved = savedModel("textModel", provider) { return saved }
+        return provider == .ollama ? defaultTextModel : provider.defaultTextModel
+    }
+
+    public func setTextModel(_ name: String, for provider: Provider) {
+        store.setString(name, forKey: Self.modelKey("textModel", provider))
+    }
+
+    public func visionModel(for provider: Provider) -> String {
+        if let saved = savedModel("visionModel", provider) { return saved }
+        // Cloud chat models read images themselves, so unless a separate vision
+        // model was chosen, screenshots go to whichever text model is selected.
+        return provider == .ollama ? defaultVisionModel : textModel(for: provider)
+    }
+
+    /// The vision model explicitly chosen for `provider`, or nil if none was —
+    /// in which case a cloud provider's images go to its text model.
+    public func chosenVisionModel(for provider: Provider) -> String? {
+        savedModel("visionModel", provider)
+    }
+
+    public func setVisionModel(_ name: String, for provider: Provider) {
+        store.setString(name, forKey: Self.modelKey("visionModel", provider))
+    }
+
+    private func savedModel(_ base: String, _ provider: Provider) -> String? {
+        guard let saved = store.string(forKey: Self.modelKey(base, provider)),
+              !saved.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return saved
+    }
+
+    /// Ollama keeps the original un-suffixed keys so existing installs keep
+    /// their local model choice; cloud providers get their own keys.
+    private static func modelKey(_ base: String, _ provider: Provider) -> String {
+        provider == .ollama ? base : "\(base).\(provider.rawValue)"
+    }
+
+    /// Whether local reasoning models (qwen3, deepseek-r1, …) may "think" before
+    /// answering. Off by default: thinking can add many seconds of silence
+    /// before the first word, which defeats a live assistant.
+    public var localModelThinking: Bool {
+        get { store.string(forKey: "localModelThinking") == "true" }
+        set { store.setString(newValue ? "true" : "false", forKey: "localModelThinking") }
+    }
+
+    /// Local models found to ignore "don't think": they reason anyway and write
+    /// it into the answer. For these, thinking is left switched on, because
+    /// Ollama then delivers the reasoning separately and the answer stays clean.
+    public var modelsThatMustThink: Set<String> {
+        Set((store.string(forKey: "localModelsThatMustThink") ?? "")
+            .split(separator: "\n").map(String.init))
+    }
+
+    public func rememberThinkingLeak(_ model: String) {
+        var models = modelsThatMustThink
+        guard models.insert(model).inserted else { return }
+        store.setString(models.sorted().joined(separator: "\n"), forKey: "localModelsThatMustThink")
+    }
+
+    // MARK: - Speech
+
     public var whisperModel: String {
-        // base.en — fastest practical model, used with a streaming window for
-        // near-real-time transcription. Core ML accelerated. The app bundles
+        // base.en — fastest practical model. Core ML accelerated. The app bundles
         // ggml-<name>.bin (+ the .mlmodelc encoder). Changeable in Settings.
         get { store.string(forKey: "whisperModel") ?? "base.en" }
         set { store.setString(newValue, forKey: "whisperModel") }
     }
+
+    /// Whether Listen also transcribes the user's own microphone (in addition
+    /// to the meeting audio coming out of the computer). On by default.
+    public var captureMicrophone: Bool {
+        get { store.string(forKey: "captureMicrophone") != "false" }
+        set { store.setString(newValue ? "true" : "false", forKey: "captureMicrophone") }
+    }
+
+    /// Spoken language for multilingual whisper models: "auto" or an ISO 639-1
+    /// code such as "en" or "id". English-only (".en") models ignore this.
+    public var speechLanguage: String {
+        get { store.string(forKey: "speechLanguage") ?? "auto" }
+        set { store.setString(newValue, forKey: "speechLanguage") }
+    }
+
+    /// Whether Listen answers by itself as soon as the other side stops
+    /// talking, instead of waiting for ⌘↩. On by default.
+    public var autoAnswer: Bool {
+        get { store.string(forKey: "autoAnswer") != "false" }
+        set { store.setString(newValue ? "true" : "false", forKey: "autoAnswer") }
+    }
+
+    // MARK: - Overlay
+
     public var overlayOrigin: CGPoint {
         get {
             let x = store.double(forKey: "overlayX") ?? 200
@@ -74,6 +170,8 @@ public final class Settings {
         }
     }
 
+    // MARK: - Context
+
     /// Persistent reference material (resume, project notes) that is always
     /// prepended as context to every answer, so the model knows the user's
     /// background for resume/project questions. Empty by default.
@@ -81,6 +179,8 @@ public final class Settings {
         get { store.string(forKey: "referenceMaterials") ?? "" }
         set { store.setString(newValue, forKey: "referenceMaterials") }
     }
+
+    // MARK: - Provider
 
     /// The inference provider (local Ollama by default; cloud providers BYOK).
     public var provider: Provider {
@@ -91,10 +191,12 @@ public final class Settings {
     /// The API key for a given cloud provider (empty for Ollama). Stored per
     /// provider so switching providers keeps each key.
     public func apiKey(for provider: Provider) -> String {
-        store.string(forKey: "apiKey.\(provider.rawValue)") ?? ""
+        (store.string(forKey: "apiKey.\(provider.rawValue)") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
     public func setAPIKey(_ key: String, for provider: Provider) {
-        store.setString(key, forKey: "apiKey.\(provider.rawValue)")
+        store.setString(key.trimmingCharacters(in: .whitespacesAndNewlines),
+                        forKey: "apiKey.\(provider.rawValue)")
     }
 
     // NOTE: These are the "best free model" recommendations by RAM tier. They

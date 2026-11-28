@@ -29,3 +29,11 @@ import Testing
     #expect(Provider.anthropic.needsAPIKey == true)
     #expect(Provider.gemini.needsAPIKey == true)
 }
+
+@Test func claudeDefaultsToSonnet5() {
+    #expect(Provider.anthropic.defaultTextModel == "claude-sonnet-5")
+    let s = Settings(store: InMemoryStore(), tier: .high)
+    s.provider = .anthropic
+    #expect(s.textModel == "claude-sonnet-5")
+    #expect(s.visionModel == "claude-sonnet-5")   // images go to the same model
+}

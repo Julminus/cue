@@ -87,3 +87,44 @@ private func makeEngine(_ fake: FakeLLM) -> AnswerEngine {
         for try await _ in makeEngine(fake).answer(userText: "q", context: .none) {}
     }
 }
+
+@Test func typedQuestionIsClassifiedByItsOwnWording() async throws {
+    let fake = FakeLLM()
+    for try await _ in makeEngine(fake).answer(userText: "tell me about yourself", context: .none) {}
+    #expect(fake.lastSystem.contains(QuestionKind.behavioral.styleDirective))
+}
+
+/// "Answer the latest question" says nothing about the question itself, so the
+/// model must be told to work out the type rather than being handed a wrong guess.
+@Test func cannedInstructionLetsTheModelJudgeTheQuestionType() async throws {
+    let fake = FakeLLM()
+    let transcript = "Them: Tell me about a project you are proud of."
+    for try await _ in makeEngine(fake).answer(userText: "Answer the most recent question.",
+                                               context: .transcript(transcript),
+                                               inferStyleFromContext: true) {}
+    #expect(fake.lastSystem.contains(QuestionKind.adaptiveDirective))
+    #expect(!fake.lastSystem.contains(QuestionKind.conceptual.styleDirective))
+    #expect(fake.lastUser.contains(transcript))
+    #expect(fake.lastModel == "qwen2.5-coder:7b")
+}
+
+@Test func screenContextUsesTheTextModel() async throws {
+    let fake = FakeLLM()
+    for try await _ in makeEngine(fake).answer(userText: "Solve it.", context: .screen("Two Sum"),
+                                               inferStyleFromContext: true) {}
+    #expect(fake.lastUser.contains("Two Sum"))
+    #expect(fake.lastImages.isEmpty)
+    #expect(fake.lastModel == "qwen2.5-coder:7b")
+}
+
+@Test func cloudProviderGetsItsOwnModelNotTheLocalOne() async throws {
+    let fake = FakeLLM()
+    let store = InMemoryStore()
+    let settings = Settings(store: store, tier: .high)
+    settings.textModel = "qwen3:4b"          // a local choice…
+    settings.provider = .gemini              // …then the user switches to Gemini
+    let engine = AnswerEngine(client: fake, modes: ModesManager(store: store), settings: settings)
+    for try await _ in engine.answer(userText: "q", context: .none) {}
+    #expect(fake.lastModel == Provider.gemini.defaultTextModel)
+    #expect(fake.lastModel != "qwen3:4b")
+}

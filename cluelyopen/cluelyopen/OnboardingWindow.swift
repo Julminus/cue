@@ -18,6 +18,7 @@ struct OnboardingView: View {
     @State private var step = 0
     @State private var hasScreen = false
     @State private var hasAccess = false
+    @State private var hasMicrophone = false
     @State private var appeared = false
     // Re-check permission status on a timer while the wizard is open.
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -46,13 +47,9 @@ struct OnboardingView: View {
         }
         .frame(width: 640, height: 500)
         .preferredColorScheme(.dark)
-        .onReceive(ticker) { _ in
-            hasScreen = permissions.hasScreenRecording
-            hasAccess = permissions.hasAccessibility
-        }
+        .onReceive(ticker) { _ in refreshPermissions() }
         .onAppear {
-            hasScreen = permissions.hasScreenRecording
-            hasAccess = permissions.hasAccessibility
+            refreshPermissions()
             withAnimation(.easeOut(duration: 0.5)) { appeared = true }
         }
     }
@@ -87,6 +84,12 @@ struct OnboardingView: View {
         .background(.black.opacity(0.25))
     }
 
+    private func refreshPermissions() {
+        hasScreen = permissions.hasScreenRecording
+        hasAccess = permissions.hasAccessibility
+        hasMicrophone = permissions.hasMicrophone
+    }
+
     private func advance(_ delta: Int) {
         withAnimation(.easeInOut(duration: 0.4)) {
             step = max(0, min(stepCount - 1, step + delta))
@@ -119,17 +122,24 @@ struct OnboardingView: View {
     }
 
     private var permissionsStep: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Grant permissions").font(.system(size: 24, weight: .semibold, design: .rounded))
                 .foregroundStyle(Cue.text)
             Text("Cue needs these macOS permissions. After clicking Grant, you may need to toggle it on in System Settings, then return here.")
                 .font(.callout).foregroundStyle(Cue.muted)
+                .fixedSize(horizontal: false, vertical: true)
 
             permissionCard(
                 title: "Screen Recording",
                 subtitle: "Required — captures meeting audio and reads your screen.",
                 granted: hasScreen,
                 grant: { permissions.requestScreenRecording(); permissions.openScreenRecordingSettings() }
+            )
+            permissionCard(
+                title: "Microphone",
+                subtitle: "Optional — lets Listen transcribe your own voice too.",
+                granted: hasMicrophone,
+                grant: { permissions.requestMicrophone() }
             )
             permissionCard(
                 title: "Accessibility",
@@ -157,7 +167,7 @@ struct OnboardingView: View {
             Spacer()
             if !granted { Button("Grant", action: grant).buttonStyle(CueButtonStyle()) }
         }
-        .padding(14)
+        .padding(11)
         .background(Cue.panel, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12)
             .strokeBorder(granted ? Color.green.opacity(0.35) : Color.white.opacity(0.06), lineWidth: 1))
@@ -167,7 +177,7 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("How it works").font(.system(size: 24, weight: .semibold, design: .rounded))
                 .foregroundStyle(Cue.text)
-            tourRow("waveform", "Listen", "Capture meeting audio → live transcript → press ⌘↩ (or Send) for an answer.")
+            tourRow("waveform", "Listen", "Transcribes the meeting and your microphone live → press ⌘↩ for an answer.")
             tourRow("text.viewfinder", "Read Screen", "Answer a coding question that's visible on your screen.")
             tourRow("camera.viewfinder", "Screenshot", "Drag-select a region → solved by a vision model.")
             tourRow("paperclip", "Upload", "Add an image, PDF, or text file as context.")
@@ -265,8 +275,9 @@ struct CueButtonStyle: ButtonStyle {
     }
 }
 
-final class OnboardingWindowController {
+final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
+    private var onDismiss: (() -> Void)?
     private let flagKey = "didCompleteOnboarding"
 
     var shouldShow: Bool { !UserDefaults.standard.bool(forKey: flagKey) }
@@ -274,13 +285,16 @@ final class OnboardingWindowController {
     func show(permissions: PermissionsManager, onFinish: @escaping () -> Void) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        // Already open (Setup Guide chosen twice): just bring it forward.
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
 
+        onDismiss = onFinish
         let root = OnboardingView(permissions: permissions) { [weak self] in
             UserDefaults.standard.set(true, forKey: self?.flagKey ?? "didCompleteOnboarding")
-            self?.window?.close()
-            self?.window = nil
-            NSApp.setActivationPolicy(.accessory)
-            onFinish()
+            self?.window?.close()   // windowWillClose does the rest
         }
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 500),
                          styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -290,8 +304,20 @@ final class OnboardingWindowController {
         w.isMovableByWindowBackground = true
         w.isReleasedWhenClosed = false
         w.contentView = NSHostingView(rootView: root)
+        w.delegate = self
         w.center()
         w.makeKeyAndOrderFront(nil)
         window = w
+    }
+
+    /// Reached from "Get Started" and from the window's own close button alike,
+    /// so the overlay always appears afterwards. (Only "Get Started" marks the
+    /// wizard as completed; closing it early brings it back next launch.)
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+        NSApp.setActivationPolicy(.accessory)
+        let dismissed = onDismiss
+        onDismiss = nil
+        dismissed?()
     }
 }
